@@ -67,13 +67,10 @@
 </fieldset>
 
 <h2>Števci po moči signala</h2>
-<p><label><input type="checkbox" id="decoded" style="width:auto"> Pokaži dekodirane signale</label></p>
-<div id="keysbox" hidden>
-  <label>Ključi za dekodiranje, v vsaki vrstici »ID ključ« (ID * velja za vse). Ostanejo samo v tej strani.
-    <textarea id="keys" rows="3" autocomplete="off" spellcheck="false"></textarea></label>
-</div>
+<label>Ključi za dekodiranje, v vsaki vrstici »ID ključ« (ID * velja za vse). Ostanejo samo v tej strani.
+  <textarea id="keys" rows="3" autocomplete="off" spellcheck="false"></textarea></label>
 <div class="scroll"><table>
-  <thead><tr><th>ID (klik za nastavitev)<th>Izdelovalec<th>Vrsta<th>Signal<th>Zadnjič<th>Št.<th id="dhead" hidden>Dekodirano</tr></thead>
+  <thead><tr><th>ID (klik za nastavitev)<th>Signal<th>Vrednost</tr></thead>
   <tbody id="meters"></tbody>
 </table></div>
 <p id="nometers">Ni še zaznanih števcev. Vklopi iskanje.</p>
@@ -126,10 +123,7 @@ function draw() {
 }
 setInterval(draw, 1000);
 
-const meters = new Map(); /* id -> {id, mfr, type, rssi, time, count, hex} */
-const TYPES = { "02": "elektrika", "03": "plin", "04": "toplota", "06": "topla voda", "07": "voda", "08": "delilnik",
-  "0C": "toplota", "15": "vroča voda", "16": "hladna voda", "1A": "dimni javljalnik", "37": "radijski pretvornik" };
-
+const meters = new Map(); /* id -> {id, rssi, hex} */
 const hex = b => [...b].map(x => x.toString(16).padStart(2, "0")).join("").toUpperCase();
 const bytes = h => Uint8Array.from(h.match(/../g) || [], x => parseInt(x, 16));
 const le = b => b.reduceRight((n, x) => n * 256 + x, 0);
@@ -224,8 +218,7 @@ async function decode(t, keys) {
 const keyList = () => [...$("keys").value.matchAll(/^\s*(\*|[0-9A-Fa-f]{8})\s+([0-9A-Fa-f]{32})\s*$/gm)].map(m => [m[1].toUpperCase(), m[2]]);
 
 async function table() {
-  const show = $("decoded").checked, keys = keyList();
-  $("keysbox").hidden = $("dhead").hidden = !show;
+  const keys = keyList();
   const rows = [];
   for (const m of [...meters.values()].sort((a, b) => b.rssi - a.rssi)) {
     const tr = document.createElement("tr");
@@ -233,11 +226,11 @@ async function table() {
     id.type = "button";
     id.textContent = m.id;
     id.onclick = () => { $("id").value = m.id; tab("main"); };
-    const cells = [id, m.mfr, m.type, m.rssi + " dBm", new Date(m.time).toLocaleTimeString("sl"), m.count];
-    if (show) cells.push((await decode(bytes(m.hex), keys)).join("\n"));
-    for (const c of cells) {
+    const lines = await decode(bytes(m.hex), keys);
+    /* the current reading; if there is none, the first line says why */
+    const value = lines.find(l => /^(stanje|prostornina): /.test(l))?.replace(/^.*?: /, "") ?? lines[0] ?? "–";
+    for (const c of [id, m.rssi + " dBm", value]) {
       const td = document.createElement("td");
-      td.style.whiteSpace = "pre-line";
       td.append(c);
       tr.append(td);
     }
@@ -246,7 +239,7 @@ async function table() {
   $("meters").replaceChildren(...rows);
   $("nometers").hidden = rows.length > 0;
 }
-$("decoded").onchange = $("keys").onchange = table;
+$("keys").onchange = table;
 
 function tab(name) {
   for (const n of ["main", "scan"]) {
@@ -280,9 +273,7 @@ function handle(line) {
       draw();
     }
     const field = name => new RegExp(" " + name + "=(\\w+)").exec(line)?.[1] ?? "";
-    const type = field("type");
-    meters.set(id, { id, mfr: field("mfr"), type: TYPES[type] ?? type, rssi: Number(rssi), time: Date.now(),
-      count: (meters.get(id)?.count ?? 0) + 1, hex: field("hex") });
+    meters.set(id, { id, rssi: Number(rssi), hex: field("hex") });
     table();
   } else if (line.startsWith("# ")) {
     const m = /^# id=(\w+) key=(\w+) status=(\w+)/.exec(line);
