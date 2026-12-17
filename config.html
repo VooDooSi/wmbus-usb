@@ -13,6 +13,7 @@
   #state { font-weight: bold; margin-left: .5rem }
   #state.ok { color: green } #state.warn { color: darkorange } #state.bad { color: red }
   td { padding: .1rem 1rem .1rem 0 }
+  svg { width: 100%; font-size: 11px; fill: currentColor }
   pre { height: 14rem; overflow: auto; border: 1px solid gray; padding: .5rem; font-size: .75rem }
 </style>
 
@@ -51,6 +52,11 @@
   <p>Zaznani števci (klik vpiše ID): <span id="meters">–</span></p>
 </fieldset>
 
+<h2>Moč signala v živo</h2>
+<p>Za graf vklopi iskanje števcev. Vsaka pika je en sprejet telegram, prikazanih je zadnjih 10 minut.</p>
+<svg id="graph" viewBox="0 0 640 240" role="img" aria-label="Graf moči signala po števcih; trenutne vrednosti so v seznamu pod njim"></svg>
+<p id="legend">Ni še podatkov.</p>
+
 <details><summary>Dnevnik</summary><pre id="log"></pre></details>
 
 <script>
@@ -69,6 +75,31 @@ let port, reader, reading, waiting, seen = 0;
 function state(cls, text) { $("state").className = cls; $("state").textContent = text; }
 function status(s) { state(...(STATUS[s] || ["warn", "Neznano stanje: " + s])); }
 
+const SPAN = 600000; /* ms shown in the graph */
+const COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#17becf"];
+const history = new Map(); /* meter id -> [[time, dBm]] */
+
+function draw() {
+  const now = Date.now(), y = v => 10 + (-40 - Math.max(-120, Math.min(-40, v))) * 2.6;
+  let svg = "", legend = "", i = 0;
+  for (let v = -40; v >= -120; v -= 20)
+    svg += `<line x1="40" x2="635" y1="${y(v)}" y2="${y(v)}" stroke="gray" opacity=".3"/><text x="0" y="${y(v) + 4}">${v}</text>`;
+  svg += '<text x="40" y="236">pred 10 min</text><text x="635" y="236" text-anchor="end">zdaj</text>';
+  for (const [id, points] of history) {
+    while (points.length && now - points[0][0] > SPAN) points.shift();
+    const color = COLORS[i++ % COLORS.length]; /* by first appearance, so a meter keeps its color */
+    if (!points.length) continue;
+    const xy = points.map(([t, v]) => [635 - (now - t) / SPAN * 595, y(v)]);
+    svg += `<polyline fill="none" stroke="${color}" stroke-width="2" points="${xy.join(" ")}"/>`;
+    svg += xy.map(([a, b]) => `<circle cx="${a}" cy="${b}" r="3" fill="${color}"/>`).join("");
+    const [t, v] = points[points.length - 1];
+    legend += `<span style="color:${color}">●</span> ${id}: <b>${v} dBm</b> (pred ${Math.round((now - t) / 1000)} s) &nbsp; `;
+  }
+  $("graph").innerHTML = svg;
+  $("legend").innerHTML = legend || "Ni še podatkov.";
+}
+setInterval(draw, 1000);
+
 function handle(line) {
   const log = $("log");
   log.textContent = (log.textContent + line + "\n").slice(-20000);
@@ -84,7 +115,14 @@ function handle(line) {
     $("age").textContent = d.age == null ? "–" : "pred " + d.age + " s (ob zadnjem izpisu)";
   } else if (line.startsWith("RX ")) {
     const id = / id=(\w{8})/.exec(line)?.[1];
-    if (!id || $("m" + id)) return;
+    if (!id) return;
+    const rssi = / rssi=(-?\d+)/.exec(line)?.[1];
+    if (rssi) {
+      if (!history.has(id)) history.set(id, []);
+      history.get(id).push([Date.now(), Number(rssi)]);
+      draw();
+    }
+    if ($("m" + id)) return;
     if ($("meters").textContent === "–") $("meters").textContent = "";
     const b = document.createElement("button");
     b.type = "button";
