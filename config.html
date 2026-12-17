@@ -143,10 +143,36 @@ async function read() {
   state("", "Ni povezave.");
 }
 
+/* Android's Web Serial picker does not list this device, so drive its CDC-ACM interfaces over WebUSB.
+   Interface and endpoint numbers are those of receiver/usb_config.h. */
+async function usbPort() {
+  const d = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x1209, productId: 0xD035 }] });
+  return {
+    async open() {
+      await d.open();
+      if (!d.configuration) await d.selectConfiguration(1);
+      await d.claimInterface(0);
+      await d.claimInterface(1);
+      /* SET_CONTROL_LINE_STATE: DTR + RTS */
+      await d.controlTransferOut({ requestType: "class", recipient: "interface", request: 0x22, value: 3, index: 0 });
+      this.readable = new ReadableStream({
+        async pull(c) {
+          const r = await d.transferIn(3, 64);
+          if (r.status !== "ok") throw new Error("USB " + r.status);
+          c.enqueue(new Uint8Array(r.data.buffer));
+        }
+      });
+      this.writable = new WritableStream({ write: async data => { await d.transferOut(2, data); } });
+    },
+    close: () => d.close()
+  };
+}
+
 $("connect").onclick = async () => {
-  if (!navigator.serial) return state("bad", "Ta brskalnik ne podpira Web Serial. Uporabi Chrome ali Edge.");
+  const android = /Android/.test(navigator.userAgent);
+  if (!(android ? navigator.usb : navigator.serial)) return state("bad", "Ta brskalnik ne podpira povezave z napravo. Uporabi Chrome ali Edge.");
   try {
-    const p = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x1209, usbProductId: 0xD035 }] });
+    const p = android ? await usbPort() : await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x1209, usbProductId: 0xD035 }] });
     await p.open({ baudRate: 115200 });
     port = p;
   } catch (e) {
