@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="sl">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>wmbus-usb nastavitev</title>
+<style>
+  :root { color-scheme: light dark }
+  body { font: 16px/1.4 system-ui, sans-serif; max-width: 42rem; margin: 1rem auto; padding: 0 1rem }
+  fieldset { margin: 1rem 0 }
+  label { display: block; margin: .5rem 0 }
+  input { font: 1rem monospace; width: 100%; box-sizing: border-box; padding: .3rem }
+  button { font: inherit; padding: .3rem .8rem }
+  #state { font-weight: bold; margin-left: .5rem }
+  #state.ok { color: green } #state.warn { color: darkorange } #state.bad { color: red }
+  td { padding: .1rem 1rem .1rem 0 }
+  pre { height: 14rem; overflow: auto; border: 1px solid gray; padding: .5rem; font-size: .75rem }
+</style>
+
+<h1>wmbus-usb sprejemnik</h1>
+<p><button id="connect">Poveži</button> <button id="disconnect" disabled>Prekini</button>
+  <span id="state" role="status">Ni povezave. Potrebuješ Chrome ali Edge.</span></p>
+
+<table>
+  <tr><td>Stanje števca<td id="m3">–</tr>
+  <tr><td>Začetek meseca<td id="month">–</tr>
+  <tr><td>Signal<td id="rssi">–</tr>
+  <tr><td>Zadnji telegram<td id="age">–</tr>
+  <tr><td>V napravi<td id="cfg">–</tr>
+</table>
+
+<form id="form">
+  <fieldset id="setup" disabled>
+    <legend>Nastavitev</legend>
+    <label>ID modula ali števca (8 mest)
+      <input id="id" required pattern="[0-9A-Fa-f]{8}" autocomplete="off"></label>
+    <label>Ključ AES (32 hex znakov)
+      <input id="key" type="password" required pattern="[0-9A-Fa-f]{32}" autocomplete="off"></label>
+    <button>Vpiši in shrani</button>
+    <span id="result" role="status"></span>
+  </fieldset>
+</form>
+
+<fieldset id="tools" disabled>
+  <legend>Preverjanje</legend>
+  <button id="show">Osveži stanje</button>
+  <button id="scan">Vklopi/izklopi iskanje števcev</button>
+  <button id="boot">Bootloader</button>
+  <p>Zaznani števci (klik vpiše ID): <span id="meters">–</span></p>
+</fieldset>
+
+<details><summary>Dnevnik</summary><pre id="log"></pre></details>
+
+<script>
+const $ = id => document.getElementById(id);
+const STATUS = {
+  ok: ["ok", "Povezano, deluje."],
+  waiting: ["warn", "Nastavljeno, števca še nisem slišal. Počakaj minuto ali dve; preveri ID in anteno."],
+  no_id: ["warn", "Manjka ID."],
+  no_key: ["warn", "Manjka ključ."],
+  wrong_key: ["bad", "Števec slišim, ključ ni pravi."],
+  unsupported: ["bad", "Šifriranje ali vsebina števca ni podprta."],
+  no_radio: ["bad", "CC1101 se ne odziva: preveri povezavo in 3,3 V."],
+};
+let port, reader, reading, waiting, seen = 0;
+
+function state(cls, text) { $("state").className = cls; $("state").textContent = text; }
+function status(s) { state(...(STATUS[s] || ["warn", "Neznano stanje: " + s])); }
+
+function handle(line) {
+  const log = $("log");
+  log.textContent = (log.textContent + line + "\n").slice(-20000);
+  log.scrollTop = log.scrollHeight;
+  if (line.startsWith("{")) {
+    let d;
+    try { d = JSON.parse(line); } catch { return; }
+    seen = Date.now();
+    status(d.status);
+    $("m3").textContent = d.m3 == null ? "–" : d.m3.toFixed(3) + " m³";
+    $("month").textContent = d.month == null ? "–" : d.month.toFixed(3) + " m³";
+    $("rssi").textContent = d.rssi == null ? "–" : d.rssi + " dBm";
+    $("age").textContent = d.age == null ? "–" : "pred " + d.age + " s (ob zadnjem izpisu)";
+  } else if (line.startsWith("RX ")) {
+    const id = / id=(\w{8})/.exec(line)?.[1];
+    if (!id || $("m" + id)) return;
+    if ($("meters").textContent === "–") $("meters").textContent = "";
+    const b = document.createElement("button");
+    b.type = "button";
+    b.id = "m" + id;
+    b.textContent = id + " (" + (/ rssi=(-?\d+)/.exec(line)?.[1] ?? "?") + " dBm)";
+    b.onclick = () => $("id").value = id;
+    $("meters").append(b, " ");
+  } else if (line.startsWith("# ")) {
+    const m = /^# id=(\w+) key=(\w+) status=(\w+)/.exec(line);
+    if (m) {
+      seen = Date.now();
+      $("cfg").textContent = "ID " + (m[1] === "none" ? "ni vpisan" : m[1]) + ", ključ " + (m[2] === "set" ? "vpisan" : "ni vpisan");
+      status(m[3]);
+    }
+    waiting?.(line.slice(2));
+  }
+}
+
+async function send(text) {
+  const w = port.writable.getWriter();
+  try { await w.write(new TextEncoder().encode(text + "\n")); }
+  finally { w.releaseLock(); }
+}
+
+/* send a command and wait for the "# ..." answer that starts with `want` */
+async function ask(cmd, want) {
+  const answer = new Promise((ok, fail) => {
+    const t = setTimeout(() => fail(new Error("ni odgovora")), 3000);
+    waiting = line => {
+      if (line.startsWith(want)) { clearTimeout(t); ok(line); }
+      else if (line.startsWith("error")) { clearTimeout(t); fail(new Error(line)); }
+    };
+  });
+  answer.catch(() => {}); // if send() throws first
+  try { await send(cmd); return await answer; }
+  finally { waiting = null; }
+}
+
+async function read() {
+  const dec = new TextDecoder();
+  let buf = "";
+  reader = port.readable.getReader();
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const lines = (buf + dec.decode(value, { stream: true })).split("\n");
+      buf = lines.pop();
+      lines.forEach(l => handle(l.trim()));
+    }
+  } catch (e) {
+    handle("napaka branja: " + e.message);
+  }
+  reader.releaseLock();
+  await port.close().catch(() => {});
+  port = null;
+  $("connect").disabled = false;
+  $("disconnect").disabled = $("setup").disabled = $("tools").disabled = true;
+  state("", "Ni povezave.");
+}
+
+$("connect").onclick = async () => {
+  if (!navigator.serial) return state("bad", "Ta brskalnik ne podpira Web Serial. Uporabi Chrome ali Edge.");
+  try {
+    const p = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x1209, usbProductId: 0xD035 }] });
+    await p.open({ baudRate: 115200 });
+    port = p;
+  } catch (e) {
+    return state("bad", "Povezava ni uspela: " + e.message);
+  }
+  $("connect").disabled = true;
+  $("disconnect").disabled = false;
+  seen = Date.now();
+  state("warn", "Povezano, preverjam napravo …");
+  reading = read();
+  try {
+    await send(""); // end any half-typed line
+    await ask("show", "id=");
+    $("setup").disabled = $("tools").disabled = false;
+  } catch {
+    // the scanner firmware takes single letters as commands, so nothing else is sent to it
+    state("bad", "Naprava ne odgovarja kot sprejemnik. Je naložen scanner? Naloži ga z: make flash-receiver");
+  }
+};
+
+$("disconnect").onclick = () => reader?.cancel();
+
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  $("result").textContent = "Vpisujem …";
+  try {
+    await ask("id " + $("id").value, "id set");
+    await ask("key " + $("key").value, "key set");
+    await ask("save", "saved");
+    $("key").value = "";
+    await ask("show", "id=");
+    $("result").textContent = "Shranjeno.";
+  } catch (err) {
+    $("result").textContent = "Ni uspelo: " + err.message;
+  }
+};
+
+$("show").onclick = () => ask("show", "id=").catch(e => state("bad", e.message));
+$("scan").onclick = () => ask("scan", "scan").catch(e => state("bad", e.message));
+
+$("boot").onclick = async () => {
+  if (!confirm("Preklopim v bootloader za nalaganje? Sprejemnik do takrat ne deluje.")) return;
+  try { await send("boot"); } catch (e) { return state("bad", e.message); }
+  await reader?.cancel();
+  await reading;
+  state("warn", "Modul je v bootloaderju. Naloži z: make flash-receiver");
+};
+
+/* the receiver reports every 60 s */
+setInterval(() => {
+  if (port && !$("setup").disabled && Date.now() - seen > 70000) state("bad", "Že več kot 70 s ni izpisa iz naprave.");
+}, 5000);
+</script>
+</html>
