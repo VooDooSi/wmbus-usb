@@ -28,17 +28,20 @@
   <tr><td>V napravi<td id="cfg">–</tr>
 </table>
 
-<form id="form">
-  <fieldset id="setup" disabled>
-    <legend>Nastavitev</legend>
+<fieldset id="setup" disabled>
+  <legend>Nastavitev</legend>
+  <form id="idform">
     <label>ID modula ali števca (8 mest)
       <input id="id" required pattern="[0-9A-Fa-f]{8}" autocomplete="off"></label>
-    <label>Ključ AES (32 hex znakov)
+    <button>Shrani ID</button>
+  </form>
+  <form id="keyform">
+    <label>Ključ AES (32 hex znakov; vpiši samo ob prvi nastavitvi ali menjavi)
       <input id="key" type="password" required pattern="[0-9A-Fa-f]{32}" autocomplete="off"></label>
-    <button>Vpiši in shrani</button>
-    <span id="result" role="status"></span>
-  </fieldset>
-</form>
+    <button>Shrani ključ</button>
+  </form>
+  <span id="result" role="status"></span>
+</fieldset>
 
 <fieldset id="tools" disabled>
   <legend>Preverjanje</legend>
@@ -195,20 +198,20 @@ $("connect").onclick = async () => {
 
 $("disconnect").onclick = () => reader?.cancel();
 
-$("form").onsubmit = async e => {
-  e.preventDefault();
+/* the device keeps ID and key separately, so each is written on its own */
+async function save(name) {
   $("result").textContent = "Vpisujem …";
   try {
-    await ask("id " + $("id").value, "id set");
-    await ask("key " + $("key").value, "key set");
+    await ask(name + " " + $(name).value, name + " set");
     await ask("save", "saved");
-    $("key").value = "";
+    if (name === "key") $("key").value = "";
     await ask("show", "id=");
     $("result").textContent = "Shranjeno.";
   } catch (err) {
     $("result").textContent = "Ni uspelo: " + err.message;
   }
-};
+}
+for (const name of ["id", "key"]) $(name + "form").onsubmit = e => { e.preventDefault(); save(name); };
 
 $("show").onclick = () => ask("show", "id=").catch(e => state("bad", e.message));
 $("scan").onclick = () => ask("scan", "scan").catch(e => state("bad", e.message));
